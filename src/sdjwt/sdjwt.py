@@ -66,8 +66,10 @@ def b64url_encode(raw):
 def b64url_decode(text, label="segment"):
     """Decode one unpadded base64url segment, rejecting non canonical spellings."""
     value = _text(text, label)
-    if not value:
-        raise _bad("malformed", f"{label} is empty", "parse")
+    # The alphabet is URL-safe only: padding, spaces, '+' and '/' are refused
+    # before decoding even gets a chance to tolerate them.
+    if not value or not _B64URL.fullmatch(value):
+        raise _bad("malformed", f"{label} is not unpadded base64url", "parse")
     if len(value) % 4 == 1:
         raise _bad("malformed", f"{label} has an impossible length", "parse")
     padded = value + "=" * (-len(value) % 4)
@@ -75,6 +77,10 @@ def b64url_decode(text, label="segment"):
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
     except (binascii.Error, ValueError) as exc:
         raise _bad("malformed", f"{label} is not base64url", "parse") from exc
+    # Re-encoding must reproduce the spelling byte for byte, which also
+    # rejects a trailing quantum whose residual bits are non-zero.
+    if b64url_encode(raw) != value:
+        raise _bad("malformed", f"{label} is not canonical base64url", "parse")
     return raw
 
 
@@ -104,7 +110,15 @@ def parse_compact(token):
         raise _bad("malformed", "header must carry a real alg", "parse")
     if not segments[2]:
         raise _bad("malformed", "issuer jwt must be signed", "parse")
-    disclosures = [chunk for chunk in chunks[1:-1] if chunk]
+    # The signature is a segment as well, so it has to be canonical base64url
+    # rather than merely non-empty.
+    b64url_decode(segments[2], "signature")
+    # Every chunk between the issuer jwt and the final chunk is a disclosure;
+    # an empty chunk (from a doubled tilde) is a malformed segment, not
+    # something to quietly drop.
+    disclosures = chunks[1:-1]
+    for chunk in disclosures:
+        b64url_decode(chunk, "disclosure")
     return {
         "header": header,
         "payload": payload,
@@ -116,13 +130,13 @@ def parse_compact(token):
 
 
 def compute_digest(disclosure, alg=DEFAULT_ALG):
-    """Digest a disclosure exactly as the issuer does: over its ascii encoding."""
+    """Digest a disclosure exactly as the issuer does: over its ascii text."""
     name = _text(alg, "alg")
     if name not in _ALGS:
-        raise _bad("sd-alg", "unsupported digest alg")
+        raise _bad("sd-alg", "unsupported digest alg", "alg")
     text = _text(disclosure, "disclosure")
     b64url_decode(text, "disclosure")
-    return b64url_encode(_ALGS[name](b64url_decode(text, "disclosure")).digest())
+    return b64url_encode(_ALGS[name](text.encode("ascii")).digest())
 
 
 def parse_disclosure(disclosure):
@@ -137,7 +151,7 @@ def parse_disclosure(disclosure):
     salt, name, value = decoded
     if not isinstance(salt, str) or not _B64URL.fullmatch(salt):
         raise _bad("salt", "disclosure salt must be base64url text")
-    if len(salt) < 8:
+    if len(salt) < MIN_SALT_CHARS:
         raise _bad("salt", "disclosure salt is too short")
     if not isinstance(name, str) or not name:
         raise _bad("disclosure", "disclosure name must be text")
@@ -148,32 +162,41 @@ def parse_disclosure(disclosure):
 
 def _collect(node, digests):
     if isinstance(node, dict):
+        slots = node.get("_sd")
+        if slots is not None:
+            if not isinstance(slots, list) or not slots:
+                raise _bad("digest", "_sd must be a non empty array", "digest")
+            # Duplicates are rejected inside one container; the same digest may
+            # still legitimately appear in a sibling container.
+            seen = set()
+            for entry in slots:
+                if not isinstance(entry, str):
+                    raise _bad("digest", "_sd entries must be text", "digest")
+                if entry in seen:
+                    raise _bad("duplicate", "duplicate disclosure digest", "digest")
+                seen.add(entry)
+                digests.append(entry)
         for key, value in node.items():
-            if key == "_sd":
-                if not isinstance(value, list) or not value:
-                    raise _bad("digest", "_sd must be a non empty array")
-                for entry in value:
-                    if not isinstance(entry, str):
-                        raise _bad("digest", "_sd entries must be text")
-                    digests.append(entry)
-            else:
+            if key != "_sd":
                 _collect(value, digests)
         return
     if isinstance(node, list):
+        seen = set()
         for item in node:
             if isinstance(item, dict) and set(item) == {"..."}:
                 entry = item["..."]
                 if not isinstance(entry, str):
-                    raise _bad("digest", "array slot must carry a digest")
-                if entry in digests:
-                    raise _bad("duplicate", "duplicate disclosure digest")
+                    raise _bad("digest", "array slot must carry a digest", "digest")
+                if entry in seen:
+                    raise _bad("duplicate", "duplicate disclosure digest", "digest")
+                seen.add(entry)
                 digests.append(entry)
             else:
                 _collect(item, digests)
         return
     if node is None or isinstance(node, (str, int, float, bool)):
         return
-    raise _bad("digest", "unsupported json value")
+    raise _bad("digest", "unsupported json value", "digest")
 
 
 def _resolve(node, pending, used, alg):
@@ -206,9 +229,11 @@ def _resolve(node, pending, used, alg):
                 digest = item["..."]
                 pair = pending.get(digest)
                 if pair is None:
+                    # An undisclosed slot disappears; the rest keep their order.
                     continue
+                _name, value = pair
                 used.add(digest)
-                out.append(item)
+                out.append(_resolve(value, pending, used, alg))
             else:
                 out.append(_resolve(item, pending, used, alg))
         return out
@@ -218,30 +243,33 @@ def _resolve(node, pending, used, alg):
 def resolve_claims(payload, disclosures, alg=DEFAULT_ALG):
     """Merge disclosures into the payload, substituting every digest slot."""
     if not isinstance(payload, dict):
-        raise _bad("digest", "payload must be a json object")
+        raise _bad("digest", "payload must be a json object", "digest")
     name = _text(alg, "alg")
     if name not in _ALGS:
-        raise _bad("sd-alg", "unsupported digest alg")
-    listed = []
-    _collect(payload, listed)
+        raise _bad("sd-alg", "unsupported digest alg", "alg")
+    _collect(payload, [])
     pending = {}
     for text in disclosures:
         digest = compute_digest(text, name)
         if digest in pending:
-            raise _bad("duplicate", "the same disclosure was supplied twice")
+            raise _bad("duplicate", "the same disclosure was supplied twice", "disclosure")
         _salt, claim, value = parse_disclosure(text)
         pending[digest] = (claim, value)
     used = set()
     out = _resolve(payload, pending, used, name)
     if not used:
-        raise _bad("disclosure", "no disclosure was resolved")
+        raise _bad("disclosure", "no disclosure was resolved", "disclosure")
+    # A disclosure with no slot to anchor it rejects the whole resolution; it
+    # may not be ignored and may not displace anything else.
+    if used != set(pending):
+        raise _bad("disclosure", "disclosure has no matching digest slot", "disclosure")
     return out
 
 
 def presentation_hash(parsed):
     """Digest of the presentation without the key binding jwt, trailing tilde included."""
     base = parsed["signed_part"] + "." + parsed["signature"]
-    body = "~".join([base] + list(parsed["disclosures"]))
+    body = "~".join([base] + list(parsed["disclosures"])) + "~"
     return b64url_encode(hashlib.sha256(body.encode("ascii")).digest())
 
 
@@ -259,6 +287,7 @@ def check_key_binding(kb, parsed, policy, now=None):
         payload = _json_object(b64url_decode(segments[1], "kb-payload"), "kb-payload")
         if not segments[2]:
             raise _Reject("kb-malformed", "kb jwt must be signed", "binding")
+        b64url_decode(segments[2], "kb-signature")
     except _Reject:
         return "kb-malformed"
     except ValueError:
@@ -275,7 +304,8 @@ def check_key_binding(kb, parsed, policy, now=None):
     if isinstance(issued, bool) or not isinstance(issued, int):
         return "kb-iat"
     clock = 0 if now is None else int(now)
-    if clock - issued > MAX_SKEW:
+    # The issue time may drift either way, never more than MAX_SKEW.
+    if abs(clock - issued) > MAX_SKEW:
         return "kb-iat"
     return None
 
@@ -285,8 +315,8 @@ def present(parsed, selector, policy, now=None):
     if not isinstance(parsed, dict) or not isinstance(policy, dict):
         raise ValueError("parsed token and policy must be mappings")
     alg = parsed["payload"].get("_sd_alg", DEFAULT_ALG)
-    if alg not in _ALGS:
-        raise _bad("sd-alg", "unsupported digest alg")
+    if not isinstance(alg, str) or alg not in _ALGS:
+        raise _bad("sd-alg", "unsupported digest alg", "alg")
     claims = resolve_claims(parsed["payload"], parsed["disclosures"], alg)
     wanted = list(selector)
     if not wanted:
@@ -295,14 +325,12 @@ def present(parsed, selector, policy, now=None):
         if not isinstance(name, str):
             raise ValueError("selector entries must be text")
         if name not in claims:
-            continue
+            raise ValueError(f"selector names an unknown claim: {name}")
     chosen = []
-    revealed = set()
     for text in parsed["disclosures"]:
         _salt, name, _value = parse_disclosure(text)
         if name in wanted:
             chosen.append(text)
-            revealed.add(name)
     base = parsed["signed_part"] + "." + parsed["signature"]
     body = "~".join([base] + chosen + [""])
     aud = policy.get("aud")
@@ -311,11 +339,11 @@ def present(parsed, selector, policy, now=None):
         raise ValueError("policy must carry aud and nonce")
     clock = 0 if now is None else int(now)
     sd_hash = b64url_encode(hashlib.sha256(body.encode("ascii")).digest())
-    payload = {"aud": aud, "iat": clock, "nonce": nonce, "sd_hash": sd_hash}
+    kb_payload = {"aud": aud, "iat": clock, "nonce": nonce, "sd_hash": sd_hash}
     kb = ".".join(
         [
             b64url_encode(_canonical({"alg": "ES256", "typ": "kb+jwt"})),
-            b64url_encode(_canonical(payload)),
+            b64url_encode(_canonical(kb_payload)),
             b64url_encode(b"kb-signature"),
         ]
     )
@@ -331,17 +359,18 @@ def verify_presentation(token, policy, now=None):
     except ValueError:
         return _fail("parse", "malformed")
     payload = parsed["payload"]
-    alg = DEFAULT_ALG
-    if alg not in _ALGS:
+    # The digest algorithm comes from the credential itself, defaulting to
+    # SHA-256; anything else is an alg-stage failure.
+    alg = payload.get("_sd_alg", DEFAULT_ALG)
+    if not isinstance(alg, str) or alg not in _ALGS:
         return _fail("alg", "sd-alg")
     try:
-        collect = []
-        _collect(payload, collect)
         claims = resolve_claims(payload, parsed["disclosures"], alg)
     except ValueError as exc:
         return _fail(getattr(exc, "stage", "disclosure"), getattr(exc, "reason", "malformed"))
+    # Validity is judged only after disclosure resolution succeeded.
     issuer = policy.get("issuer")
-    if isinstance(issuer, str) and claims.get("iss") != issuer:
+    if not isinstance(issuer, str) or claims.get("iss") != issuer:
         return _fail("validity", "issuer")
     expiry = claims.get("exp")
     if isinstance(expiry, bool) or not isinstance(expiry, int):
